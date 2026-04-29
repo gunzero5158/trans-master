@@ -1,0 +1,39 @@
+#transmaster-tooltip {
+  position: absolute;
+  z-index: 999999;
+  background: #1e293b;
+  color: #f1f5f9;
+  padding: 12px;
+  border-radius: 8px;
+  box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.3);
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  max-width: 480px;
+  border: 1px solid #334155;
+  display: none;
+}
+
+.tm-header {
+  font-size: 10px;
+  text-transform: uppercase;
+  color: #6366f1;
+  font-weight: bold;
+  margin-bottom: 8px;
+}
+
+.tm-original {
+  font-size: 12px;
+  opacity: 0.6;
+  margin-bottom: 8px;
+  border-bottom: 1px solid #334155;
+  padding-bottom: 8px;
+}
+
+.tm-translated {
+  line-height: 1.5;
+}
+
+.tm-loading {
+  font-style: italic;
+  opacity: 0.7;
+}
