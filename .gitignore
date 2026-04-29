@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Local secrets
+.env
+.env.*
+*.local
+
+# Build and release artifacts
+dist/
+build/
+release/
+*.zip
+*.crx
+*.pem
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
