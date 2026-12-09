@@ -51,18 +51,18 @@ async function loadProfile() {
     return {provider, key:old.geminiKey, model:old.activeModel === 'gemini-3-flash' ? 'gemini-3-flash-preview' : old.activeModel || 'gemini-2.5-flash'};
 }
 
-async function generate({provider,key,model}, prompt, timeout) {
-    const messages = [{role:'user',content:prompt}];
+async function generate({provider,key,model}, instructions, text, timeout) {
+    const messages = [{role:"system",content:instructions},{role:'user',content:text}];
     let output;
     if (provider === 'gemini') {
         const data = await providerRequest(provider,'/models/'+encodeURIComponent(model)+':generateContent',key,
-            {contents:[{parts:[{text:prompt}]}]},timeout);
+            {systemInstruction:{parts:[{text:instructions}]}, contents:[{role:"user",parts:[{text}]}]},timeout);
         output = data.candidates?.[0]?.content?.parts?.filter(p=>!p.thought).map(p=>p.text).join('');
     } else if (provider === 'claude') {
-        const data = await providerRequest(provider,'/messages',key,{model,messages,max_tokens:4096},timeout);
+        const data = await providerRequest(provider,'/messages',key,{model,system:instructions,messages:[{role:"user",content:text}],max_tokens:4096},timeout);
         output = data.content?.filter(p=>p.type==='text').map(p=>p.text).join('');
     } else if (provider === 'openai') {
-        const data = await providerRequest(provider,'/responses',key,{model,input:prompt,store:false},timeout);
+        const data = await providerRequest(provider,'/responses',key,{model,instructions,input:text,store:false},timeout);
         output = data.output?.flatMap(item=>item.content || []).filter(p=>p.type==='output_text').map(p=>p.text).join('');
     } else {
         const data = await providerRequest(provider,'/chat/completions',key,{model,messages},timeout);
