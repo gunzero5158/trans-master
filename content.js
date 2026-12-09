@@ -140,10 +140,9 @@
     });
 
     // 全文翻译逻辑
-    const INVALID_TAGS = new Set(['script', 'style', 'noscript', 'textarea', 'pre', 'code', 'kbd', 'var', 'samp', 'svg']);
-    let _isTranslating = false;
 
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+        if (request.action === 'translation-retrying') session?.retrying(request.deadline);
         if (request.action === 'ping') {
             sendResponse({ pong: true });
             return;
@@ -155,152 +154,130 @@
         }
     });
 
-    // Helper for concurrency control
-    async function pMap(array, mapper, concurrency = 2) {
-        const results = [];
-        let nextIndex = 0;
 
-        async function runWorker() {
-            while (nextIndex < array.length) {
-                const index = nextIndex++;
-                try {
-                    results[index] = await mapper(array[index], index);
-                } catch (err) {
-                    results[index] = { error: err };
-                }
+    let session;
+    const originals = new WeakMap();
+    const excluded = 'script,style,textarea,pre,code,kbd,var,samp,svg,noscript,[translate="no"],[hidden],#tm-page-progress,#transmaster-tooltip';
+    function translatePage(lang) {
+        session?.stop();
+        const panel = createProgressIndicator();
+        const label = document.createElement('span');
+        const retry = document.createElement('button');
+        retry.textContent = '重试失败段落';
+        panel.append(label, retry);
+        const pending = new Set();
+        const failures = new Set();
+        const deadlines = new Set();
+        let busy = false, written = 0, hide;
+        const current = session = {
+            stop() { observer.disconnect(); clearTimeout(hide); panel.remove(); },
+            retrying(id) { if (deadlines.has(id)) label.textContent = '翻译服务正在重试…'; }
+        };
+        const selector = 'p,li,h1,h2,h3,h4,h5,h6,button,td,th,label,div,article,section,body';
+        function walk(root, visit) {
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            let node = root.nodeType === 3 ? root : walker.nextNode();
+            while (node) {
+                const el = node.parentElement;
+                if (el && !el.closest(excluded) && !el.isContentEditable && /\p{L}/u.test(node.data) && el.getClientRects().length)
+                    visit(node, el.closest(selector) || el);
+                node = walker.nextNode();
             }
         }
-
-        const workers = [];
-        for (let i = 0; i < Math.min(concurrency, array.length); i++) {
-            workers.push(runWorker());
-        }
-        await Promise.all(workers);
-        return results;
-    }
-
-    async function translatePage(targetLang) {
-        if (_isTranslating) {
-            console.log('Translation already in progress, skipping.');
-            showPageNotification('翻译正在进行中...', 'warning');
-            return;
-        }
-        _isTranslating = true;
-
-        try {
-            console.log('Starting page translation to:', targetLang);
-
-            // 1. Extract text nodes
-            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
-                acceptNode: function (node) {
-                    try {
-                        const parent = node.parentElement;
-                        if (!parent) return NodeFilter.FILTER_REJECT;
-
-                        const tag = parent.tagName.toLowerCase();
-                        if (INVALID_TAGS.has(tag)) return NodeFilter.FILTER_REJECT;
-
-                        // Skip contentEditable areas
-                        if (parent.isContentEditable) return NodeFilter.FILTER_REJECT;
-
-                        // Skip already translated
-                        if (parent.hasAttribute('data-tm-translated')) return NodeFilter.FILTER_REJECT;
-
-                        // Lightweight visibility check
-                        if (parent.offsetWidth === 0 && parent.offsetHeight === 0) {
-                            return NodeFilter.FILTER_REJECT;
-                        }
-
-                        const text = node.textContent.trim();
-                        // Filter out pure numbers, symbols, or very short text
-                        if (text.length < 2 || /^[\d\s\W]+$/.test(text)) {
-                            return NodeFilter.FILTER_REJECT;
-                        }
-
-                        return NodeFilter.FILTER_ACCEPT;
-                    } catch (e) {
-                        // Safety: if any check throws, skip this node
-                        return NodeFilter.FILTER_REJECT;
-                    }
-                }
+        function collect(root) {
+            walk(root, (node, block) => {
+                const old = originals.get(node);
+                if (old?.lang !== lang || old.output !== node.data) pending.add(block);
             });
-
-            const nodes = [];
-            let node;
-            while (node = walker.nextNode()) {
-                nodes.push(node);
-            }
-
-            if (nodes.length === 0) {
-                console.log('No text nodes found to translate');
-                showPageNotification('未找到可翻译的文本', 'warning');
-                return;
-            }
-
-            console.log(`Found ${nodes.length} text nodes. Batching...`);
-
-            // 2. Batch text nodes (smaller batches = more reliable)
-            const BATCH_SIZE = 10;
-            const batches = [];
-            for (let i = 0; i < nodes.length; i += BATCH_SIZE) {
-                batches.push(nodes.slice(i, i + BATCH_SIZE));
-            }
-
-            console.log(`Processing ${batches.length} batches with concurrency 2...`);
-
-            // 3. Show progress indicator
-            const progressDiv = createProgressIndicator();
-            updateProgress(progressDiv, 0, batches.length, 0);
-
-            // Inject spinner style if needed
-            if (!document.getElementById('tm-spin-style')) {
-                const style = document.createElement('style');
-                style.id = 'tm-spin-style';
-                style.textContent = '@keyframes spin {to{transform:rotate(360deg)}}';
-                document.head.appendChild(style);
-            }
-
-            let completed = 0;
-            let errorCount = 0;
-
-            // 4. Process batches with concurrency 2
-            await pMap(batches, async (batch, i) => {
-                try {
-                    await translateBatch(batch, targetLang);
-                } catch (err) {
-                    errorCount++;
-                    console.error(`Batch ${i + 1}/${batches.length} failed:`, err.message);
-                } finally {
-                    completed++;
-                    updateProgress(progressDiv, completed, batches.length, errorCount);
-                }
-            }, 2);
-
-            // 5. Show completion
-            const translatedCount = nodes.length - errorCount * BATCH_SIZE;
-            if (errorCount === 0) {
-                progressDiv.innerHTML = `<span style="color:#10b981">✓</span> 翻译完成 (${nodes.length} 段)`;
-            } else if (errorCount === batches.length) {
-                progressDiv.innerHTML = `<span style="color:#ef4444">✗</span> 翻译失败，请检查 API Key 和网络`;
-                progressDiv.style.borderColor = '#ef4444';
-            } else {
-                progressDiv.innerHTML = `<span style="color:#f59e0b">⚠</span> 翻译完成，${errorCount}/${batches.length} 批次失败`;
-            }
-
-            setTimeout(() => {
-                if (progressDiv && progressDiv.parentNode) progressDiv.remove();
-            }, errorCount > 0 ? 6000 : 3000);
-
-            console.log(`Page translation complete. Errors: ${errorCount}/${batches.length}`);
-
-        } catch (err) {
-            console.error('Page translation error:', err);
-            showPageNotification('翻译出错: ' + err.message, 'error');
-        } finally {
-            _isTranslating = false;
         }
+        function snapshot(block) {
+            const parts = [];
+            walk(block, (node, owner) => {
+                if (owner !== block) return;
+                const old = originals.get(node);
+                parts.push({node, value:node.data, source:old?.output === node.data ? old.source : node.data});
+            });
+            return parts;
+        }
+        async function translate(batch) {
+            const rows = batch.map(snapshot);
+            const deadline = Date.now()+65000;
+            deadlines.add(deadline);
+            let timer;
+            try {
+                const request = chrome.runtime.sendMessage({action:'translate', targetLang:lang, deadline,
+                    text:JSON.stringify(rows.map(parts => parts.map(p => p.source)))});
+                const timeout = new Promise((_,reject) => {
+                    timer=setTimeout(() => reject(new Error('翻译超时')), deadline-Date.now()+1000);
+                });
+                const response = await Promise.race([request,timeout]);
+                if (current !== session) return;
+                if (response?.error) throw new Error(response.error);
+                const result = JSON.parse(response.translatedText);
+                if (!Array.isArray(result) || result.length !== rows.length) throw new Error('段落数量不匹配');
+                rows.forEach((parts,i) => {
+                    const block=batch[i], values=result[i];
+                    if (!block.isConnected || !parts.length) return;
+                    const latest=snapshot(block);
+                    if (latest.length !== parts.length || latest.some((p,j)=>p.node !== parts[j].node || p.value !== parts[j].value)) {
+                        collect(block);
+                        return;
+                    }
+                    if (!Array.isArray(values) || values.length !== parts.length || !values.every(v=>typeof v==='string' && v.trim())) {
+                        failures.add(block);
+                        return;
+                    }
+                    parts.forEach(({node,source},j)=>{
+                        const output=source.match(/^\s*/)[0]+values[j].trim()+source.match(/\s*$/)[0];
+                        originals.set(node,{source,output,lang});
+                        if (node.data !== output) node.data=output;
+                    });
+                    failures.delete(block);
+                    written++;
+                });
+            } catch(error) {
+                console.warn('整页翻译失败',error.message);
+                batch.filter(block=>block.isConnected).forEach(block=>failures.add(block));
+            } finally { clearTimeout(timer); deadlines.delete(deadline); }
+        }
+        async function run() {
+            if (busy || session !== current) return;
+            busy=true;
+            clearTimeout(hide);
+            panel.style.display='flex';
+            retry.hidden=true;
+            while (pending.size && current===session) {
+                label.textContent='正在翻译 · 已写入 '+written+' 段';
+                const next=Array.from(pending).slice(0,20);
+                next.forEach(block=>pending.delete(block));
+                await Promise.all([next.slice(0,10),next.slice(10)].filter(b=>b.length).map(translate));
+            }
+            busy=false;
+            label.textContent='已写入 '+written+' 段'+(failures.size?' · '+failures.size+' 段失败':'');
+            retry.hidden=!failures.size;
+            if (!failures.size) hide=setTimeout(()=>panel.style.display='none',3000);
+        }
+        retry.onclick=()=>{
+            for (const block of failures) if (block.isConnected) pending.add(block);
+            failures.clear();
+            run();
+        };
+        const observer=new MutationObserver(records=>{
+            for (const record of records) {
+                if (panel.contains(record.target)) continue;
+                if (record.type==='characterData') collect(record.target);
+                else for (const node of record.addedNodes) collect(node);
+            }
+            if (pending.size) run();
+        });
+        observer.observe(document.body,{subtree:true,childList:true,characterData:true});
+        collect(document.body);
+        for (const block of Array.from(pending)) {
+            const rect=block.getBoundingClientRect();
+            if (rect.bottom<=0 || rect.top>=innerHeight) {pending.delete(block); pending.add(block);}
+        }
+        run();
     }
-
     function createProgressIndicator() {
         let div = document.getElementById('tm-page-progress');
         if (div) div.remove();
@@ -311,91 +288,4 @@
         return div;
     }
 
-    function updateProgress(div, completed, total, errors) {
-        const spinner = '<div style="width:16px;height:16px;border:2px solid #6366f1;border-top-color:transparent;border-radius:50%;animation:spin 1s linear infinite;flex-shrink:0;"></div>';
-        let text = `正在翻译: ${completed}/${total}`;
-        if (errors > 0) text += ` <span style="color:#ef4444">(${errors} 失败)</span>`;
-        div.innerHTML = `${spinner} <span>${text}</span>`;
-    }
-
-    function showPageNotification(message, type = 'info') {
-        const div = createProgressIndicator();
-        const color = type === 'warning' ? '#f59e0b' : type === 'error' ? '#ef4444' : '#10b981';
-        const icon = type === 'warning' ? '⚠' : type === 'error' ? '✗' : 'ℹ';
-        div.innerHTML = `<span style="color:${color}">${icon}</span> ${message}`;
-        setTimeout(() => { if (div.parentNode) div.remove(); }, 4000);
-    }
-
-    async function translateBatch(nodes, targetLang) {
-        // Filter out nodes that may have been removed from DOM
-        const validNodes = nodes.filter(n => n.parentElement && n.parentElement.isConnected);
-        if (validNodes.length === 0) return;
-
-        const texts = validNodes.map(n => n.nodeValue.trim());
-        const jsonPayload = JSON.stringify(texts);
-
-        return new Promise((resolve, reject) => {
-            let settled = false;
-            const timeout = setTimeout(() => {
-                if (!settled) {
-                    settled = true;
-                    reject(new Error('翻译批次超时'));
-                }
-            }, 25000);
-
-            try {
-                chrome.runtime.sendMessage({
-                    action: 'translate',
-                    text: jsonPayload,
-                    targetLang: targetLang
-                }, (response) => {
-                    if (settled) return;
-                    settled = true;
-                    clearTimeout(timeout);
-
-                    // Check runtime errors first
-                    if (chrome.runtime.lastError) {
-                        reject(new Error(chrome.runtime.lastError.message));
-                        return;
-                    }
-
-                    if (response && response.translatedText) {
-                        try {
-                            const translatedArray = JSON.parse(response.translatedText);
-
-                            if (!Array.isArray(translatedArray)) {
-                                throw new Error("Response is not an array");
-                            }
-
-                            // Apply translations 1:1
-                            validNodes.forEach((node, index) => {
-                                if (index < translatedArray.length) {
-                                    const newText = translatedArray[index];
-                                    if (newText && typeof newText === 'string' && node.parentElement) {
-                                        const parent = node.parentElement;
-                                        if (!parent.hasAttribute('data-tm-original')) {
-                                            parent.setAttribute('data-tm-original', node.nodeValue);
-                                            parent.setAttribute('data-tm-translated', 'true');
-                                        }
-                                        node.nodeValue = newText;
-                                    }
-                                }
-                            });
-                            resolve();
-                        } catch (e) {
-                            console.error("Parse error:", e, response.translatedText?.substring(0, 200));
-                            reject(new Error("AI 返回格式解析失败"));
-                        }
-                    } else {
-                        reject(new Error(response ? response.error : '翻译服务无响应'));
-                    }
-                });
-            } catch (e) {
-                settled = true;
-                clearTimeout(timeout);
-                reject(e);
-            }
-        });
-    }
-
-})(); // end of TransMaster IIFE
+})();

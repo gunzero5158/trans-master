@@ -1,0 +1,73 @@
+const bases = {
+    gemini: 'https://generativelanguage.googleapis.com/v1beta',
+    openai: 'https://api.openai.com/v1',
+    claude: 'https://api.anthropic.com/v1',
+    deepseek: 'https://api.deepseek.com',
+    glm: 'https://open.bigmodel.cn/api/paas/v4'
+};
+
+async function providerRequest(provider, path, key, body, timeout = 20000) {
+    if (!Object.hasOwn(bases, provider) || !key) throw new Error('请先配置服务商 API Key');
+    const headers = {'Content-Type':'application/json'};
+    if (provider === 'gemini') headers['x-goog-api-key'] = key;
+    else if (provider === 'claude') Object.assign(headers, {
+        'x-api-key':key, 'anthropic-version':'2023-06-01', 'anthropic-dangerous-direct-browser-access':'true'
+    });
+    else headers.Authorization = 'Bearer ' + key;
+    const response = await fetch(bases[provider] + path, {
+        method:body ? 'POST' : 'GET', headers, body:JSON.stringify(body),
+        signal:AbortSignal.timeout(Math.max(1,timeout)), redirect:'error'
+    });
+    const data = await response.json();
+    if (!response.ok) throw Object.assign(new Error(data.error?.message || 'HTTP ' + response.status), {status:response.status});
+    return data;
+}
+
+async function listModels(provider,key) {
+    const models = new Set();
+    let cursor = '';
+    do {
+        const query = new URLSearchParams();
+        if (provider === 'gemini') query.set('pageSize','100');
+        if (cursor) query.set(provider === 'gemini' ? 'pageToken' : 'after_id',cursor);
+        const page = await providerRequest(provider,'/models?' + query,key);
+        for (const item of page.models || page.data || []) {
+            const id = item.id || item.name?.replace(/^models\//,'');
+            if (!id) continue;
+            if (provider === 'gemini' && !item.supportedGenerationMethods?.includes('generateContent')) continue;
+            if (provider === 'openai' && !/^(gpt-|chatgpt-|o\d)/.test(id)) continue;
+            if (/image|audio|tts|transcribe|realtime|embedding|robotics|computer-use/i.test(id)) continue;
+            models.add(id);
+        }
+        cursor = page.nextPageToken || (page.has_more && page.last_id);
+    } while (cursor);
+    return [...models].sort();
+}
+
+async function loadProfile() {
+    const {provider = 'gemini', profiles = {}} = await chrome.storage.local.get(['provider','profiles']);
+    if (profiles[provider]) return {provider,...profiles[provider]};
+    const old = await chrome.storage.sync.get(['activeModel','geminiKey']);
+    return {provider, key:old.geminiKey, model:old.activeModel === 'gemini-3-flash' ? 'gemini-3-flash-preview' : old.activeModel || 'gemini-2.5-flash'};
+}
+
+async function generate({provider,key,model}, prompt, timeout) {
+    const messages = [{role:'user',content:prompt}];
+    let output;
+    if (provider === 'gemini') {
+        const data = await providerRequest(provider,'/models/'+encodeURIComponent(model)+':generateContent',key,
+            {contents:[{parts:[{text:prompt}]}]},timeout);
+        output = data.candidates?.[0]?.content?.parts?.filter(p=>!p.thought).map(p=>p.text).join('');
+    } else if (provider === 'claude') {
+        const data = await providerRequest(provider,'/messages',key,{model,messages,max_tokens:4096},timeout);
+        output = data.content?.filter(p=>p.type==='text').map(p=>p.text).join('');
+    } else if (provider === 'openai') {
+        const data = await providerRequest(provider,'/responses',key,{model,input:prompt,store:false},timeout);
+        output = data.output?.flatMap(item=>item.content || []).filter(p=>p.type==='output_text').map(p=>p.text).join('');
+    } else {
+        const data = await providerRequest(provider,'/chat/completions',key,{model,messages},timeout);
+        output = data.choices?.[0]?.message?.content;
+    }
+    if (!output?.trim()) throw new Error('模型未返回译文');
+    return output.trim();
+}

@@ -1,4 +1,4 @@
-importScripts('messaging.js', 'translation-strategy.js');
+importScripts('messaging.js', 'translation-strategy.js', 'providers.js');
 
 chrome.runtime.onInstalled.addListener(() => {
     chrome.storage.sync.get(['targetLang', 'enabled', 'activeModel'], (existing) => {
@@ -99,7 +99,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         console.log('Received translation request, length:', request.text.length);
         (async () => {
             try {
-                const translatedText = await handleTranslation(request.text, request.targetLang);
+                const translatedText = await handleTranslation(request.text, request.targetLang, request.deadline, () => {
+                    if (sender.tab) chrome.tabs.sendMessage(sender.tab.id, {action:"translation-retrying", deadline:request.deadline}).catch(() => {});
+                });
                 sendResponse({ translatedText });
             } catch (error) {
                 console.error('Translation failed:', error.message);
@@ -110,173 +112,27 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 });
 
-let _configCache = null;
-let _configCacheTime = 0;
-
-async function getConfig() {
-    const now = Date.now();
-    if (_configCache && (now - _configCacheTime) < 5000) {
-        return _configCache;
-    }
-
-    const stored = await chrome.storage.sync.get(['geminiKey', 'activeModel']);
-    _configCache = {
-        geminiKey: stored.geminiKey,
-        activeModel: stored.activeModel || TransMasterTranslationStrategy.STABLE_MODEL
-    };
-    _configCacheTime = now;
-    return _configCache;
-}
-
-chrome.storage.onChanged.addListener(() => {
-    _configCache = null;
-    _configCacheTime = 0;
-});
-
-async function fetchWithTimeout(url, options, timeoutMs = 15000) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-    try {
-        return await fetch(url, { ...options, signal: controller.signal });
-    } catch (error) {
-        if (error.name === 'AbortError') {
-            throw new Error(`API 请求超时 (${timeoutMs / 1000}s)`);
-        }
-        throw error;
-    } finally {
-        clearTimeout(timeoutId);
-    }
-}
-
-async function requestGemini({
-    activeModel,
-    apiKey,
-    prompt,
-    mode,
-    timeoutMs,
-    generationConfig
-}) {
-    if (!apiKey) {
-        throw new Error('请先在插件选项中配置 Gemini API Key');
-    }
-
-    return TransMasterTranslationStrategy.runModelAttemptPlan({
-        activeModel,
-        execute: async (modelName, attemptIndex) => {
-            if (attemptIndex > 0) {
-                console.warn(`Retrying translation with model ${modelName}`);
-            }
-
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
-            const response = await fetchWithTimeout(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    contents: [{ parts: [{ text: prompt }] }],
-                    generationConfig: {
-                        ...generationConfig,
-                        max_output_tokens: TransMasterTranslationStrategy.estimateMaxOutputTokens(
-                            prompt.length,
-                            mode
-                        ),
-                        thinking_config: { thinking_budget: 0 }
-                    }
-                })
-            }, timeoutMs);
-
-            const data = await response.json().catch(() => ({}));
-
-            if (!response.ok) {
-                const error = new Error(data.error?.message || `Gemini API error: ${response.status}`);
-                error.status = response.status;
-                throw error;
-            }
-
-            if (data.error) {
-                const error = new Error(data.error.message);
-                error.status = data.error.code;
-                throw error;
-            }
-
-            return { data, modelName };
-        }
-    });
-}
-
-function normalizeTranslationError(error) {
-    if (TransMasterTranslationStrategy.isRetryableGeminiError(error)) {
-        return new Error('当前模型繁忙，已自动重试并切换稳定模型；如果仍失败，请稍后再试。');
-    }
-    return error;
-}
-
 async function handleQuickTranslation(text, targetLang) {
-    const config = await getConfig();
     const prompt = `Translate to ${targetLang}. Output ONLY the translation, nothing else:\n${text}`;
 
-    try {
-        const { data, modelName } = await requestGemini({
-            activeModel: config.activeModel,
-            apiKey: config.geminiKey,
-            prompt,
-            mode: 'quick',
-            timeoutMs: 10000,
-            generationConfig: {
-                temperature: 0
-            }
-        });
-
-        if (!data.candidates?.[0]?.content?.parts?.[0]?.text) {
-            throw new Error('API 未返回有效翻译结果');
-        }
-
-        console.log('Quick translation model:', modelName);
-        return data.candidates[0].content.parts[0].text.trim();
-    } catch (error) {
-        throw normalizeTranslationError(error);
-    }
+    return generate(await loadProfile(), prompt, 14000);
 }
 
-async function handleTranslation(text, targetLang) {
-    const config = await getConfig();
-    const prompt = `Translate the following JSON array of texts to ${targetLang}. Return ONLY a JSON array of translated strings with the same length. Keep formatting, URLs, code, numbers unchanged.\n\n${text}`;
+async function handleTranslation(text, targetLang, deadline, onRetry) {
+    const prompt = `Translate the following JSON array of texts to ${targetLang}. Each inner array represents one paragraph split into inline text slots. Translate it coherently as a whole. Preserve the meaning of linked and emphasized slots. Return only JSON of identical nested array shape with one nonempty translated string per slot. Keep formatting, URLs, code, numbers unchanged.\n\n${text}`;
 
-    try {
-        const { data, modelName } = await requestGemini({
-            activeModel: config.activeModel,
-            apiKey: config.geminiKey,
-            prompt,
-            mode: 'batch',
-            timeoutMs: 20000,
-            generationConfig: {
-                temperature: 0.1,
-                response_mime_type: 'application/json'
-            }
-        });
-
-        if (!data.candidates?.[0]?.content?.parts?.[0]?.text) {
-            if (data.promptFeedback?.blockReason) {
-                throw new Error(`内容被安全过滤器拦截: ${data.promptFeedback.blockReason}`);
-            }
-            throw new Error('API 未返回有效结果，请检查 API Key 或网络');
+    const profile = await loadProfile();
+    const end = deadline || Date.now()+65000;
+    for (let attempt=0; ; attempt++) {
+        const remaining = end-Date.now();
+        if (remaining <= 0) throw new Error('翻译超时');
+        try {
+            const result = await generate(profile,prompt,Math.min(30000,remaining));
+            return result.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
+        } catch (error) {
+            if (attempt || ![429,500,502,503,504].includes(error.status)) throw error;
+            onRetry?.();
+            await new Promise(resolve=>setTimeout(resolve,900));
         }
-
-        if (data.candidates[0].finishReason === 'MAX_TOKENS') {
-            throw new Error('API 输出被截断，当前批次过大');
-        }
-
-        let rawText = data.candidates[0].content.parts[0].text.trim();
-        rawText = rawText.replace(/^```json\s*/, '').replace(/^```\s*/, '').replace(/\s*```$/, '');
-
-        if (!rawText.startsWith('[')) {
-            console.warn("AI didn't return JSON array:", rawText.substring(0, 100));
-            throw new Error('AI 未返回有效的 JSON 数组，请重试');
-        }
-
-        console.log('Batch translation model:', modelName);
-        return rawText;
-    } catch (error) {
-        throw normalizeTranslationError(error);
     }
 }
