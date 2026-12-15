@@ -129,6 +129,10 @@
             font-weight: 500;
             font-size: 14px;
         }
+        input[type=checkbox] { width:auto; margin-right:8px; }
+        .card > label { margin-top:16px; }
+        .card button { margin-top:12px; padding:10px 14px; }
+        #status { overflow-wrap:anywhere; }
     </style>
 </head>
 
@@ -145,6 +149,18 @@
         <button id="refresh">读取模型列表</button>
         <label for="model">翻译模型（可输入模型 ID）</label>
         <input id="model" list="catalog" autocomplete="off"><datalist id="catalog"></datalist>
+        <button id="testModel">测试模型连接</button>
+        <div class="hint">使用当前输入的密钥向模型发送一次 Hello 翻译请求，可能产生费用。</div>
+        <div id="modelStatus" role="status" class="hint"></div>
+    </div>
+    <div class="card">
+        <h2>翻译与缓存</h2>
+        <label><input type="checkbox" id="dynamicTranslation">启动整页翻译后，自动翻译后续加载的内容</label>
+        <p class="hint">开启后，新内容会发送给所选服务商，直到停止翻译或关闭页面。</p>
+        <label for="pageLimit">每次整页翻译的批次上限（含拆分批次）</label>
+        <input id="pageLimit" type="number" min="1" max="1000" required value="100">
+        <label><input type="checkbox" id="persistTranslations">在本机保存译文，跨页面复用</label>
+        <button id="clearCache">清空翻译缓存</button>
     </div>
     <div class="actions">
         <button id="save">保存设置</button>

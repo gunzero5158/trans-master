@@ -1,15 +1,15 @@
 # TransMaster
 
-TransMaster is a Chrome/Edge extension for AI-powered translation. It supports quick selected-text translation and full-page translation, with Gemini model fallback and retry handling for temporary high-demand errors.
+TransMaster is a Chrome/Edge extension for AI-powered translation. It supports quick selected-text translation and full-page translation, with one retry for transient API errors.
 
 ## Features
 
 - Translate selected text directly on the current page.
 - Translate the whole visible page from the extension popup, context menu, or `Alt+T`.
 - Choose target language from the popup.
-- Configure Gemini API key and model from the options page.
-- Use Gemini 2.5 Flash as the stable default model, with Gemini 3 Flash Preview available as an option.
-- Automatically retries transient Gemini high-demand errors and falls back to the stable model.
+- Configure and test Gemini, GPT, Claude, DeepSeek or GLM in Options.
+- Stop translation, restore original text or retry failed paragraphs from the page panel.
+- Dynamic translation and cross-page caching are opt-in. The default limit is 100 batches per run.
 - Reconnects/reinjects the content script when Chrome extension reloads leave old tabs with stale receivers.
 
 ## Install From Source
@@ -17,8 +17,8 @@ TransMaster is a Chrome/Edge extension for AI-powered translation. It supports q
 1. Open Chrome or Edge and go to `chrome://extensions`.
 2. Turn on `Developer mode`.
 3. Click `Load unpacked`.
-4. Select this project folder: `D:\projects\trans-master`.
-5. Open the extension options page and enter your Gemini API key.
+4. Select this project folder: the directory containing manifest.json.
+5. Open the extension options page and choose your provider, enter its API key and select a model.
 
 For a Gemini API key, visit [Google AI Studio](https://aistudio.google.com/app/apikey).
 
@@ -34,12 +34,13 @@ For a Gemini API key, visit [Google AI Studio](https://aistudio.google.com/app/a
 This is a Manifest V3 browser extension. The main files are:
 
 - `manifest.json` - extension metadata, permissions, popup, content script, and service worker.
-- `background.js` - Gemini API calls, model fallback, retry handling, context menu, and shortcut handling.
+- `background.js` - translation requests and cancellation, context menu, and shortcut handling.
 - `content.js` - selected-text tooltip and full-page DOM text translation.
 - `popup.html` / `popup.js` - popup UI and full-page translation trigger.
-- `options.html` / `options.js` - Gemini API key and model settings.
+- `options.html` / `options.js` - provider, cache and page settings.
 - `messaging.js` - content-script readiness checks and reinjection helper.
-- `translation-strategy.js` - model selection, retry, and token-budget strategy.
+- `translation-strategy.js` - response validation, caching and retries.
+- `providers.js` - provider adapters and model discovery.
 
 Run the lightweight checks with Node.js:
 
@@ -56,8 +57,8 @@ When changing extension behavior, update the `version` field in `manifest.json` 
 
 ## Privacy And Security
 
-- The Gemini API key is stored through Chrome extension storage.
-- Page text selected for translation, or page text included in full-page translation batches, is sent to Gemini for processing.
+- New keys use local extension storage. Legacy Gemini configurations may still exist in synced storage.
+- Page text selected for translation, or page text included in full-page translation batches, is sent to the selected provider. Optional dynamic translation includes newly loaded text. Optional disk caching stores translations locally until cleared or evicted.
 - Do not commit local secrets, `.env` files, or packaged release archives.
 
 ## Suggested GitHub About
@@ -65,7 +66,7 @@ When changing extension behavior, update the `version` field in `manifest.json` 
 Description:
 
 ```text
-AI translation browser extension with selected-text and full-page translation powered by Gemini.
+AI translation browser extension with selected-text and full-page translation with selectable AI providers.
 ```
 
 Topics:

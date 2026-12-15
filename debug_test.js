@@ -1,104 +1,105 @@
-const readline = require('readline');
-const https = require('https');
+// Run with Playwright and an extension-capable Chromium browser.
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
 
-const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout
-});
-
-console.log('\n=== TransMaster Gemini API Logic Test (Updated) ===');
-console.log('This script validates the simplified prompt logic used in the fixed content.js.');
-
-rl.question('\nPlease enter your Gemini API Key: ', async (apiKey) => {
-    if (!apiKey) {
-        console.error('API Key is required to run the test.');
-        rl.close();
-        return;
-    }
-
-    const targetLang = "zh-CN";
-
-    // --- Test 1: Simple Selection Translation (Popup/Tooltip) ---
-    console.log('\n[Test 1] Simulating Selection Translation...');
-    const simpleText = "Hello, world! This is a simple test.";
-    await runTest("Selection", simpleText, targetLang, apiKey);
-
-    // --- Test 2: Content Script Batch Translation (Page Translation) ---
-    console.log('\n[Test 2] Simulating Content Script Batch Logic...');
-
-    // Mimic the fixed content.js logic (simplified prompt)
-    const batchNodes = ["Title of the page", "Click here to login", "Copyright 2024"];
-    const batchPrompt = batchNodes.map((t, idx) => `[${idx}] ${t}`).join('\n');
-
-    console.log('--- Batch Prompt being sent as "Text" ---');
-    console.log(batchPrompt);
-    console.log('---------------------------------------');
-
-    await runTest("Batch (Simplified Logic)", batchPrompt, targetLang, apiKey);
-
-    rl.close();
-});
-
-async function runTest(testName, inputPayload, targetLang, apiKey) {
-    try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
-
-        // Mimic background.js translateWithGemini Prompt Construction exactly
-        const promptLogic = `Task: Translate the following text to ${targetLang}.
-Instructions:
-1. Only return the translated text.
-2. Do not include any explanations, greetings, or meta-comments.
-3. If the input contains marks like [0], [1], keep them at the start of each corresponding line.
-
-Original Text:
-${inputPayload}`;
-
-        const response = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                contents: [{
-                    parts: [{ text: promptLogic }]
-                }],
-                generationConfig: {
-                    temperature: 0.1,
-                }
-            })
+async function checkExtension(context) {
+    const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+    assert.equal(await worker.evaluate(() => chrome.runtime.getManifest().version), require('./manifest.json').version);
+    await worker.evaluate(async () => {
+        await chrome.storage.local.set({
+            provider:'openai', profiles:{openai:{key:'fixture', model:'gpt-test'}}
         });
-
-        if (!response.ok) {
-            const errorData = await response.json().catch(() => ({}));
-            throw new Error(errorData.error?.message || `API Request Failed: ${response.status}`);
-        }
-
-        const data = await response.json();
-
-        if (data.error) throw new Error(data.error.message);
-
-        if (!data.candidates || data.candidates.length === 0 || !data.candidates[0].content) {
-            if (data.promptFeedback?.blockReason) {
-                throw new Error(`Filter Blocked: ${data.promptFeedback.blockReason}`);
-            }
-            throw new Error('No valid result returned from API');
-        }
-
-        const translatedText = data.candidates[0].content.parts[0].text.trim();
-        console.log(`\n> Result for ${testName}:`);
-        console.log(translatedText);
-
-        // Validation for Batch Test
-        if (testName.startsWith("Batch")) {
-            // Check if user instructions were translated (unexpected)
-            if (translatedText.includes("Translate the following")) {
-                console.warn("\n[WARNING] The model somehow translated phantom instructions! Check background.js prompt wrapper.");
-            } else if (translatedText.match(/\[\d+\]/)) {
-                console.log("\n[SUCCESS] Model preserved index markers correctly.");
+        self.calls = [];
+        self.fetch = async (url, init) => {
+            let {input} = JSON.parse(init.body);
+            self.calls.push(input);
+            if (input === 'first') await new Promise(resolve => setTimeout(resolve, 600));
+            if (input.startsWith('[')) {
+                const rows = JSON.parse(input);
+                // Force multi-row batches to split, then respond to each part.
+                input = JSON.stringify(rows.length > 1 ? [] : rows.map(row => row.map(value => '译' + value)));
             } else {
-                console.warn("\n[WARNING] Model stripped index markers! This might break mapping back to DOM nodes.");
+                input = '译' + input;
             }
-        }
+            return Response.json({output:[{content:[{type:'output_text', text:input}]}]});
+        };
+    });
 
-    } catch (error) {
-        console.error(`\n[FAIL] ${testName} Error:`, error.message);
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    const long = 'Long sentence. '.repeat(420);
+    await page.route('https://fixture.invalid/**', route => route.fulfill({
+        contentType:'text/html',
+        body:`<!doctype html><html lang="ja"><meta charset="utf-8">
+            <p id="a">first</p><p id="b">second</p><p>second</p>
+            <p id="c">设置</p><p>這是繁體中文</p><p>AI 翻译</p><p id="long">${long}</p></html>`
+    }));
+    await page.goto('https://fixture.invalid/');
+    const select = id => page.evaluate(id => {
+        const el = document.getElementById(id);
+        window.getSelection().selectAllChildren(el);
+        el.dispatchEvent(new MouseEvent('mouseup',{bubbles:true, button:2}));
+    }, id);
+    await select('a');
+    await page.waitForTimeout(200);
+    await select('b');
+    await page.waitForTimeout(800);
+    assert.equal(await page.locator('#transmaster-tooltip').textContent(),'译second');
+    await select('c');
+    await page.waitForTimeout(160);
+    assert.deepEqual(await worker.evaluate(() => self.calls),['first','second']);
+
+    const start = () => worker.evaluate(async () => {
+        const tab = (await chrome.tabs.query({})).find(tab => tab.url.includes('fixture.invalid'));
+        await chrome.tabs.sendMessage(tab.id,{action:'translate-page',targetLang:'zh-CN'});
+    });
+    await start();
+    await page.waitForFunction(() => document.querySelector('#a').textContent === '译first');
+    const calls = await worker.evaluate(() => self.calls.slice(2));
+    assert(!calls.some(text => /设置|翻译|繁體/.test(text)));
+    assert(calls.every(text => text.length < 2700));
+    assert.equal((await page.locator('#long').textContent()).replaceAll('译',''),long);
+    await page.getByText('恢复原文',{exact:true}).click();
+    assert.equal(await page.locator('#a').textContent(),'first');
+
+    await worker.evaluate(() => chrome.storage.local.set({dynamicTranslation:true}));
+    await start();
+    await page.waitForFunction(() => document.querySelector('#a').textContent === '译first');
+    await page.evaluate(() => document.querySelector('#a').textContent = 'new text');
+    await page.waitForFunction(() => document.querySelector('#a').textContent === '译new text');
+    await page.getByText('停止',{exact:true}).click();
+    await page.evaluate(() => document.querySelector('#a').textContent = 'another');
+    await page.waitForTimeout(750);
+    assert.equal(await page.locator('#a').textContent(),'another');
+
+    const options = await context.newPage();
+    await options.route('https://api.openai.com/**', route => route.fulfill({
+        json:{output:[{content:[{type:'output_text',text:'你好'}]}]}
+    }));
+    await options.goto(worker.url().replace('background.js','options.html'));
+    await options.waitForFunction(() => document.querySelector('#model').value === 'gpt-test');
+    await options.click('#testModel');
+    await options.waitForFunction(() => document.querySelector('#modelStatus').textContent.includes('你好'));
+    await options.fill('#pageLimit','1');
+    await options.click('#save');
+    await options.waitForFunction(() => document.querySelector('#status').textContent.includes('已保存'));
+    assert.equal(await worker.evaluate(async () => (await chrome.storage.local.get('pageLimit')).pageLimit),1);
+    await page.reload();
+    await start();
+    await page.getByText(/已达本次翻译上限/).waitFor();
+    console.log('Extension browser checks passed with simulated provider responses.');
+}
+
+async function main() {
+    const context = await chromium.launchPersistentContext('',{
+        executablePath:process.env.TEST_BROWSER,
+        headless:true,
+        args:['--disable-extensions-except=' + __dirname,'--load-extension=' + __dirname,'--headless=new']
+    });
+    try {
+        await checkExtension(context);
+    } finally {
+        await context.close();
     }
 }
+main().catch(error => { console.error(error); process.exitCode = 1; });

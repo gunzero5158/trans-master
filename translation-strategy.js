@@ -1,104 +1,82 @@
-(function (root, factory) {
-  const api = factory();
+// Only successful, structurally validated responses enter the cache.
+const translations = new Map();
+let cacheEpoch = 0;
+let diskQueue = Promise.resolve();
 
-  if (typeof module === 'object' && module.exports) {
-    module.exports = api;
-  }
+function updateDisk(operation) {
+    const next = diskQueue.then(operation);
+    diskQueue = next.catch(() => {});
+    return next;
+}
 
-  root.TransMasterTranslationStrategy = api;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
-  const STABLE_MODEL = 'gemini-2.5-flash';
-  const PREVIEW_MODEL = 'gemini-3-flash-preview';
+function clearTranslations() {
+    cacheEpoch++;
+    translations.clear();
+    return updateDisk(() => chrome.storage.local.remove('translationCache'));
+}
 
-  function resolveModelName(activeModel) {
-    return activeModel === STABLE_MODEL ? STABLE_MODEL : PREVIEW_MODEL;
-  }
+async function cacheId(parts) {
+    const bytes = new TextEncoder().encode(JSON.stringify(parts));
+    const hash = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2,'0')).join('');
+}
 
-  function buildModelAttemptPlan(activeModel) {
-    const primaryModel = resolveModelName(activeModel);
-    if (primaryModel === STABLE_MODEL) {
-      return [STABLE_MODEL, STABLE_MODEL];
-    }
-    return [primaryModel, STABLE_MODEL, STABLE_MODEL];
-  }
-
-  function estimateMaxOutputTokens(textLength, mode) {
-    if (mode === 'quick') {
-      return clamp(Math.ceil(textLength / 3) + 128, 256, 1024);
-    }
-
-    return clamp(Math.ceil(textLength / 2) + 256, 512, 4096);
-  }
-
-  function clamp(value, min, max) {
-    return Math.min(Math.max(value, min), max);
-  }
-
-  function isRetryableGeminiError(error) {
-    const message = String(error?.message || '').toLowerCase();
-    const status = Number(error?.status || error?.statusCode || 0);
-
-    if ([429, 500, 503].includes(status)) {
-      return true;
+async function cachedTranslation(request, sender, signal, onRetry) {
+    const epoch = cacheEpoch;
+    const profile = await loadProfile();
+    const quick = request.action === 'translate-quick';
+    const prompt = translationStyle(request.targetLang) + (quick
+        ? ' Return only the translation.'
+        : ' Each inner array is one paragraph with ordered inline text slots. Translate it coherently. Keep link and emphasis meanings in their slots. Return only JSON of identical nested array shape with one nonempty translated string per slot. Keep URLs, code and numbers unchanged.');
+    const id = await cacheId([profile.provider, profile.model, prompt, request.text]);
+    const memoryKey = (sender.documentId || sender.tab?.id) + ':' + id;
+    const {persistTranslations} = await chrome.storage.local.get('persistTranslations');
+    const persist = persistTranslations && !sender.tab?.incognito;
+    if (translations.has(memoryKey)) return translations.get(memoryKey);
+    if (persist) {
+        const {translationCache} = await chrome.storage.local.get('translationCache');
+        if (translationCache?.[id] && epoch === cacheEpoch) return translationCache[id];
     }
 
-    return (
-      message.includes('high demand') ||
-      message.includes('try again later') ||
-      message.includes('temporarily unavailable') ||
-      message.includes('service unavailable') ||
-      message.includes('503') ||
-      message.includes('429') ||
-      message.includes('overloaded') ||
-      message.includes('unavailable')
-    );
-  }
-
-  async function runModelAttemptPlan({
-    activeModel,
-    execute,
-    sleep = defaultSleep
-  }) {
-    const plan = buildModelAttemptPlan(activeModel);
-    let lastError = null;
-
-    for (let index = 0; index < plan.length; index += 1) {
-      const modelName = plan[index];
-
-      try {
-        return await execute(modelName, index);
-      } catch (error) {
-        lastError = error;
-
-        if (!isRetryableGeminiError(error) || index === plan.length - 1) {
-          throw error;
+    const result = await requestTranslation(profile, prompt, request, signal, onRetry);
+    if (!quick) {
+        const rows = JSON.parse(request.text);
+        const values = JSON.parse(result);
+        if (!Array.isArray(values) || values.length !== rows.length ||
+            !values.every((row,i) => Array.isArray(row) && row.length === rows[i].length &&
+                row.every(value => typeof value === 'string' && value.trim()))) {
+            throw new RangeError('译文段落或文本片段数量不匹配');
         }
-
-        const nextModel = plan[index + 1];
-        if (nextModel === modelName) {
-          await sleep(getRetryDelayMs(index));
-        }
-      }
     }
+    if (signal.aborted || epoch !== cacheEpoch || result.length > 32000) return result;
+    translations.set(memoryKey, result);
+    if (translations.size > 256) translations.delete(translations.keys().next().value);
+    if (persist) {
+        await updateDisk(async () => {
+            const {translationCache = {}, persistTranslations} = await chrome.storage.local.get(['translationCache','persistTranslations']);
+            if (epoch !== cacheEpoch || !persistTranslations) return;
+            translationCache[id] = result;
+            const entries = Object.entries(translationCache).slice(-200);
+            while (JSON.stringify(entries).length > 500000) entries.shift();
+            await chrome.storage.local.set({translationCache:Object.fromEntries(entries)});
+        }).catch(() => console.warn('无法写入翻译缓存'));
+    }
+    return result;
+}
 
-    throw lastError || new Error('Translation request failed.');
-  }
-
-  function getRetryDelayMs(index) {
-    return 900 * (index + 1);
-  }
-
-  function defaultSleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
-
-  return {
-    STABLE_MODEL,
-    PREVIEW_MODEL,
-    buildModelAttemptPlan,
-    estimateMaxOutputTokens,
-    isRetryableGeminiError,
-    resolveModelName,
-    runModelAttemptPlan
-  };
-});
+async function requestTranslation(profile, prompt, request, signal, onRetry) {
+    for (let attempt = 0; ; attempt++) {
+        signal.throwIfAborted();
+        const remaining = request.deadline - Date.now();
+        if (remaining <= 0) throw new Error('翻译超时');
+        try {
+            const result = await generate(profile, prompt, request.text, Math.min(30000, remaining), signal);
+            if (request.action === 'translate-quick') return result;
+            return result.replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
+        } catch (error) {
+            if (attempt || ![429,500,502,503,504].includes(error.status) || signal.aborted) throw error;
+            onRetry();
+            await new Promise(resolve => setTimeout(resolve, 900));
+        }
+    }
+}
