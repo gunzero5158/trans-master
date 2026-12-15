@@ -19,7 +19,7 @@
             "description": "翻译当前网页"
         }
     },
-    "version": "1.48",
+    "version": "1.51",
     "options_ui": {
         "page": "options.html",
         "open_in_tab": true

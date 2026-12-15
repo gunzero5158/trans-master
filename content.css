@@ -1,3 +1,31 @@
+#tm-page-progress.tm-collapsed {
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+#tm-page-progress.tm-collapsed > :not(.tm-summary),
+#tm-page-progress > [hidden] {
+  display: none !important;
+}
+
+#tm-page-progress .tm-summary {
+  cursor: pointer;
+  border: 1px solid #cbd5e1;
+  border-radius: 16px;
+  padding: 5px 11px;
+  color: #475569;
+  background: #f8fafc;
+  font: 12px/18px system-ui, sans-serif;
+}
+
+#tm-page-progress .tm-summary:hover,
+#tm-page-progress .tm-summary:focus-visible {
+  color: #0f172a;
+  border-color: #64748b;
+}
+
 #transmaster-tooltip {
   position: absolute;
   z-index: 999999;

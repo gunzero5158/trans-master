@@ -34,7 +34,15 @@
         return /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(nearby.slice(0,500)) ? 'ja' : '';
     }
 
+    // Capturing the address keeps odd split entries available for exact local restoration.
+    const addressPattern = /((?:https?:\/\/|\/\/)[^\s<>"'，。！？、；（）「」]+|(?<![\w@-])(?:[a-z0-9_.+-]{1,64}@)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:xn--[a-z0-9-]+|[a-z]{2,63})(?![\w-])(?::\d{1,5})?(?:[/?#][^\s<>"'，。！？、；（）「」]*)?)/giu;
+
+    function prose(text) {
+        return text.replace(addressPattern, ' ');
+    }
+
     async function matchesTargetLanguage(text, targetLang, hint) {
+        text = prose(text);
         const letters = text.replace(/[^\p{L}]/gu, '');
         if (!letters) return true;
         const han = letters.match(/\p{Script=Han}/gu)?.length || 0;
@@ -125,9 +133,24 @@
             if (attempt === selectionAttempt) tooltip.textContent = '翻译超时，请重试';
         };
         try {
-            const response = await chrome.runtime.sendMessage({action:'translate-quick', text, targetLang, id, deadline});
+            const fragments = text.split(addressPattern);
+            const mixed = fragments.length > 1;
+            const words = fragments.filter((part,i) => i % 2 === 0 && /\p{L}/u.test(part));
+            const response = await chrome.runtime.sendMessage({
+                action:mixed ? 'translate' : 'translate-quick',
+                text:mixed ? JSON.stringify([words.map(word => word.trim())]) : text, targetLang, id, deadline
+            });
             if (attempt !== selectionAttempt || controller.signal.aborted) return;
-            tooltip.textContent = response?.translatedText || response?.error || '翻译服务无响应';
+            if (mixed && response?.translatedText) {
+                const [translated] = JSON.parse(response.translatedText);
+                let index = 0;
+                tooltip.textContent = fragments.map((part,i) => {
+                    if (i % 2 || !/\p{L}/u.test(part)) return part;
+                    return part.match(/^\s*/)[0] + translated[index++].trim() + part.match(/\s*$/)[0];
+                }).join('');
+            } else {
+                tooltip.textContent = response?.translatedText || response?.error || '翻译服务无响应';
+            }
         } catch (error) {
             if (attempt === selectionAttempt && !controller.signal.aborted) tooltip.textContent = error.message;
         } finally {
@@ -237,6 +260,13 @@
                 if (active.has(id)) label.textContent = '翻译服务正在重试…';
             }
         };
+        const summary = button('', () => {
+            const collapsed = panel.classList.toggle('tm-collapsed');
+            summary.setAttribute('aria-expanded', String(!collapsed));
+            summary.textContent = collapsed ? failures.size + ' 处未完成' : '收起';
+        });
+        summary.className = 'tm-summary';
+        summary.hidden = true;
         const stopButton = button('停止', stop);
         const retry = button('重试失败段落', () => {
             for (const block of failures) if (block.isConnected) pending.add(block);
@@ -258,12 +288,17 @@
         button('关闭', () => { stop(); panel.remove(); });
 
         const selector = 'p,li,h1,h2,h3,h4,h5,h6,button,td,th,label,div,article,section,body';
+        function eligible(node) {
+            const el = node.parentElement;
+            return el && !el.closest(excluded) && !el.isContentEditable &&
+                /\p{L}/u.test(node.data) && el.getClientRects().length;
+        }
         function walk(root, visit) {
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
             let node = root.nodeType === 3 ? root : walker.nextNode();
             while (node) {
                 const el = node.parentElement;
-                if (el && !el.closest(excluded) && !el.isContentEditable && /\p{L}/u.test(node.data) && el.getClientRects().length)
+                if (eligible(node))
                     visit(node, el.closest(selector) || el);
                 node = walker.nextNode();
             }
@@ -274,14 +309,35 @@
                 if (old?.lang !== lang || old.output !== node.data) pending.add(block);
             });
         }
-        function snapshot(block) {
-            const parts = [];
-            walk(block, (node, owner) => {
-                if (owner !== block) return;
-                const old = originals.get(node);
-                parts.push({node, value:node.data, source:old?.output === node.data ? old.source : node.data});
+        function paragraphs(block) {
+            const groups = new Map();
+            let parts;
+            // Keep inline links and emphasis together, but split at visual breaks.
+            const walker = document.createTreeWalker(block, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+                acceptNode(node) {
+                    if (node.nodeType === Node.ELEMENT_NODE && node.matches(selector)) {
+                        parts = null;
+                        return NodeFilter.FILTER_REJECT;
+                    }
+                    return NodeFilter.FILTER_ACCEPT;
+                }
             });
-            return parts;
+            while (walker.nextNode()) {
+                const node = walker.currentNode;
+                if (node.nodeType === Node.ELEMENT_NODE) {
+                    if (node.matches('br,hr,img,figure,table,iframe,video')) parts = null;
+                    continue;
+                }
+                if (!eligible(node)) continue;
+                if (!parts) {
+                    parts = [];
+                    groups.set(node, parts);
+                }
+                const old = originals.get(node);
+                const source = old?.output === node.data ? old.source : node.data;
+                parts.push({node, value:node.data, source});
+            }
+            return groups;
         }
 
         let lastError = '';
@@ -318,11 +374,27 @@
                     await send(rows.slice(middle));
                     return;
                 }
+                if (response?.split && rows.length === 1 && rows[0].text.length > 1) {
+                    const fragments = rows[0].text.map(text => ({text:[text]}));
+                    await send(fragments);
+                    if (fragments.every(fragment => fragment.output)) {
+                        rows[0].output = fragments.map(fragment => fragment.output[0]);
+                    }
+                    return;
+                }
                 if (response?.error) throw new Error(response.error);
                 const values = JSON.parse(response.translatedText);
                 rows.forEach((row, index) => { row.output = values[index]; });
             } catch (error) {
-                lastError = error.message;
+                if (/json|unexpected token|截断|数量不匹配/i.test(error.message)) {
+                    lastError = '译文格式异常';
+                } else if (/timeout|超时/i.test(error.message)) {
+                    lastError = '请求超时';
+                } else if (/API Key|401|403/i.test(error.message)) {
+                    lastError = '请检查模型配置';
+                } else {
+                    lastError = '部分内容未能翻译';
+                }
             } finally {
                 clearTimeout(timeout);
                 active.delete(id);
@@ -334,7 +406,7 @@
             let size = 0;
             function flush() {
                 if (!slots.length) return;
-                const text = slots.map(slot => slot.source);
+                const text = slots.map(slot => slot.source.trim());
                 const key = JSON.stringify(text);
                 if (!unique.has(key)) unique.set(key, {text, size});
                 slots.forEach((slot,index) => {
@@ -345,44 +417,54 @@
                 size = 0;
             }
             for (const part of parts) {
-                part.slots = pieces(part.source).map(source => {
+                part.slots = part.source.split(addressPattern).flatMap((fragment,i) => {
+                    if (i % 2 || !/\p{L}/u.test(fragment)) return [{source:fragment}];
+                    return pieces(fragment).map(makeSlot);
+                });
+            }
+            function makeSlot(source) {
                     const cost = Math.ceil(source.length + 0.5 * (source.match(/[^\x00-\x7f]/g)?.length || 0)) + 8;
                     if (size + cost > 2500) flush();
                     const slot = {source};
                     slots.push(slot);
                     size += cost;
                     return slot;
-                });
             }
             flush();
         }
 
-        function apply(block, parts) {
+        function apply(block, parts, latest) {
             if (!block.isConnected || stopped) return;
-            const latest = snapshot(block);
-            if (latest.length !== parts.length ||
+            if (!latest || latest.length !== parts.length ||
                 latest.some((p,i) => p.node !== parts[i].node || p.value !== parts[i].value)) {
                 if (dynamic && !limitReached) collect(block);
+                else {
+                    failures.add(block);
+                    lastError = '网页内容发生变化，请重试';
+                }
                 return;
             }
-            if (parts.some(part => part.slots.some(slot => !slot.row.output))) {
+            if (parts.some(part => part.slots.some(slot => slot.row && !slot.row.output))) {
                 failures.add(block);
                 return;
             }
             for (const {node, source, slots} of parts) {
-                const output = slots.map(({source,row,index}) =>
+                const output = slots.map(({source,row,index}) => !row ? source :
                     source.match(/^\s*/)[0] + row.output[index].trim() + source.match(/\s*$/)[0]
                 ).join('');
                 originals.set(node, {source,output,lang});
                 if (node.data !== output) node.data = output;
             }
-            failures.delete(block);
             written++;
         }
 
         async function run() {
             if (busy || stopped) return;
             busy = true;
+            if (!failures.size) {
+                panel.classList.remove('tm-collapsed');
+                summary.hidden = true;
+            }
             retry.hidden = true;
             try {
                 while (pending.size && !stopped && !limitReached) {
@@ -390,24 +472,33 @@
                     const blocks = Array.from(pending).slice(0, 20);
                     blocks.forEach(block => pending.delete(block));
                     const unique = new Map();
-                    const jobs = new Map();
+                    const jobs = [];
                     await Promise.all(blocks.map(async block => {
                         if (!block.isConnected) return;
-                        const parts = snapshot(block);
-                        if (!parts.length) return;
-                        const source = parts.map(part => part.source).join(' ');
+                        failures.delete(block);
                         const hint = languageHint(block);
-                        if (await matchesTargetLanguage(source, lang, hint)) {
-                            for (const {node,source,value} of parts) {
-                                if (!stopped && node.data === value && source !== value) {
-                                    originals.set(node,{source,output:source,lang});
-                                    node.data = source;
+                        const groups = paragraphs(block);
+                        const todo = [];
+                        jobs.push({block,todo});
+                        for (const parts of groups.values()) {
+                            if (stopped) return;
+                            if (parts.every(({node,value}) => {
+                                const old = originals.get(node);
+                                return old?.lang === lang && old.output === value;
+                            })) continue;
+                            const source = parts.map(part => part.source).join(' ');
+                            if (await matchesTargetLanguage(source, lang, hint)) {
+                                for (const {node,source,value} of parts) {
+                                    if (!stopped && node.data === value && source !== value) {
+                                        originals.set(node,{source,output:source,lang});
+                                        node.data = source;
+                                    }
                                 }
+                                continue;
                             }
-                            return;
+                            prepare(parts, unique);
+                            todo.push(parts);
                         }
-                        prepare(parts, unique);
-                        jobs.set(block, parts);
                     }));
                     const batches = [];
                     let batch = [], size = 0;
@@ -424,7 +515,11 @@
                     for (let i = 0; i < batches.length && !stopped && !limitReached; i += 2) {
                         await Promise.all(batches.slice(i,i+2).map(send));
                     }
-                    for (const [block,parts] of jobs) apply(block, parts);
+                    for (const {block,todo} of jobs) {
+                        if (!todo.length || stopped) continue;
+                        const latest = paragraphs(block);
+                        for (const parts of todo) apply(block, parts, latest.get(parts[0].node));
+                    }
                 }
             } finally {
                 busy = false;
@@ -433,7 +528,13 @@
                     label.textContent = '已达本次翻译上限 · 已写入 ' + written + ' 段';
                 } else if (!stopped) {
                     label.textContent = '已写入 ' + written + ' 段' + (dynamic ? ' · 自动翻译中' : '');
-                    if (failures.size) label.textContent += ' · ' + failures.size + ' 段失败 ' + lastError.slice(0,80);
+                    summary.hidden = !failures.size;
+                    panel.classList.toggle('tm-collapsed', failures.size > 0);
+                    if (failures.size) {
+                        label.textContent += ' · ' + failures.size + ' 处未完成 · ' + lastError;
+                        summary.textContent = failures.size + ' 处未完成';
+                        summary.setAttribute('aria-expanded', 'false');
+                    }
                     retry.hidden = !failures.size;
                     stopButton.hidden = !dynamic && !failures.size;
                 }

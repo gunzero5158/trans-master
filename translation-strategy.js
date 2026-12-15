@@ -27,7 +27,7 @@ async function cachedTranslation(request, sender, signal, onRetry) {
     const quick = request.action === 'translate-quick';
     const prompt = translationStyle(request.targetLang) + (quick
         ? ' Return only the translation.'
-        : ' Each inner array is one paragraph with ordered inline text slots. Translate it coherently. Keep link and emphasis meanings in their slots. Return only JSON of identical nested array shape with one nonempty translated string per slot. Keep URLs, code and numbers unchanged.');
+        : ' Each inner array is one paragraph with ordered inline text slots. Translate every paragraph, including text interrupted by links. Keep link and emphasis meanings in their slots. Return only JSON of identical nested array shape with one nonempty translated string per slot. Keep URLs, code and numbers unchanged.');
     const id = await cacheId([profile.provider, profile.model, prompt, request.text]);
     const memoryKey = (sender.documentId || sender.tab?.id) + ':' + id;
     const {persistTranslations} = await chrome.storage.local.get('persistTranslations');
@@ -46,6 +46,11 @@ async function cachedTranslation(request, sender, signal, onRetry) {
             !values.every((row,i) => Array.isArray(row) && row.length === rows[i].length &&
                 row.every(value => typeof value === 'string' && value.trim()))) {
             throw new RangeError('译文段落或文本片段数量不匹配');
+        }
+        if (request.targetLang.startsWith('zh') && rows.some((row,i) =>
+            row.some((source,j) => /[ぁ-ゖ].*[ぁ-ゖ]/su.test(source) && source.trim() === values[i][j].trim())
+        )) {
+            throw new RangeError('模型原样返回了日文正文');
         }
     }
     if (signal.aborted || epoch !== cacheEpoch || result.length > 32000) return result;
